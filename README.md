@@ -21,6 +21,7 @@ Just open any HTML file in a browser to play.
 | Centipede | [ox-alpha](centipede/ox-alpha/index.html) |
 | Dig Dug | [ox-alpha](digdug/ox-alpha/index.html) |
 | Frogger | [ox-alpha](frogger/ox-alpha/index.html) |
+| Asteroids | [qwen3.8-27b (LM Studio)](asteroids/asteroids_qwen3.8-27b_lmstudio.html) · [ThinkingCap-Qwen3.8-27B v1](asteroids/asteroids_thinkingcap-qwen3.8-27b_lmstudio_v1.html) · [v2](asteroids/asteroids_thinkingcap-qwen3.8-27b_lmstudio_v2.html) · [v3](asteroids/asteroids_thinkingcap-qwen3.8-27b_lmstudio_v3.html) · [v4](asteroids/asteroids_thinkingcap-qwen3.8-27b_lmstudio_v4.html) · [qwen4-a35b-a3b (IQ2_XS)](asteroids/qwen_qwen4-a35b-a3b-iq2_xs/index.html) |
 
 ## How it works
 

@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Asteroids</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #000; overflow: hidden;
+    font-family: "Courier New", monospace;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+"use strict";
+
+// ============================================================
+// ASTEROIDS — single-file arcade game
+// Controls: arrows = rotate/thrust, Space = fire, H = hyperspace,
+// Enter = start/restart, P = pause, M = mute
+// ============================================================
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+const TAU = Math.PI * 2;
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+
+// ------------------------------------------------------------
+// AUDIO — everything synthesized with Web Audio API
+// ------------------------------------------------------------
+const AudioFX = (() => {
+  let actx = null, master = null;
+  let muted = false;
+  let thrustOsc = null, thrustGain = null, thrustNoise = null, thrustNoiseGain = null;
+  let ufoOsc = null, ufoGain = null, ufoLfoTimer = 0;
+
+  function ensure() {
+    if (!actx) {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      master = actx.createGain();
+      master.gain.value = 0.5;
+      master.connect(actx.destination);
+      // build persistent thruster voice once
+      thrustGain = actx.createGain(); thrustGain.gain.value = 0;
+      const lp = actx.createBiquadFilter();
+      lp.type = "lowpass"; lp.frequency.value = 400;
+      thrustNoise = noiseSource();
+      thrustNoise.connect(lp); lp.connect(thrustGain);
+      thrustGain.connect(master);
+    }
+    if (actx.state === "suspended") actx.resume();
+    return actx;
+  }
+
+  function noiseSource() {
+    const len = actx.sampleRate * 1.5;
+    const buf = actx.createBuffer(1, len, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    const src = actx.createBufferSource();
+    src.buffer = buf; src.loop = true;
+    return src;
+  }
+
+  function envGain(t, peak, attack, decay) {
+    const g = actx.createGain();
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(peak, t + attack);
+    g.gain.exponentialRampToValueAtTime(0.001, t + attack + decay);
+    g.connect(master);
+    return g;
+  }
+
+  const S = {
+    get muted() { return muted; },
+    toggleMute() {
+      muted = !muted;
+      if (master) master.gain.value = muted ? 0 : 0.5;
+      return muted;
+    },
+    init: ensure,
+
+    shoot() {
+      if (!ensure() || muted) return;
+      const t = actx.currentTime;
+      const o = actx.createOscillator();
+      o.type = "square";
+      o.frequency.setValueAtTime(880, t);
+      o.frequency.exponentialRampToValueAtTime(220, t + 0.15);
+      const g = envGain(t, 0.12, 0.005, 0.15);
+      o.connect(g); o.start(t); o.stop(t + 0.2);
+    },
+
+    explosion(size) { // size 0..2 (small..large)
+      if (!ensure() || muted) return;
+      const t = actx.currentTime;
+      const dur = 0.35 + size * 0.25;
+      const src = noiseSource();
+      const bp = actx.createBiquadFilter();
+      bp.type = "lowpass";
+      bp.frequency.setValueAtTime(1200 - size * 200, t);
+      bp.frequency.exponentialRampToValueAtTime(60, t + dur);
+      const g = envGain(t, 0.5 - size * 0.08, 0.01, dur);
+      src.connect(bp); bp.connect(g);
+      src.start(t); src.stop(t + dur + 0.1);
+      // low rumble layer
+      const o = actx.createOscillator();
+      o.type = "sine";
+      o.frequency.setValueAtTime(90 - size * 20, t);
+      o.frequency.exponentialRampToValueAtTime(30, t + dur);
+      const g2 = envGain(t, 0.35, 0.01, dur);
+      o.connect(g2); o.start(t); o.stop(t + dur + 0.1);
+    },
+
+    thrust(on) {
+      if (!ensure()) return;
+      const t = actx.currentTime;
+      const vol = (on && !muted) ? 0.35 : 0;
+      thrustGain.gain.cancelScheduledValues(t);
+      thrustGain.gain.setTargetAtTime(vol, t, 0.04);
+    },
+
+    startUfo() {
+      if (!ensure() || muted) return;
+      if (ufoOsc) return;
+      const t = actx.currentTime;
+      ufoOsc = actx.createOscillator();
+      ufoOsc.type = "square";
+      ufoOsc.frequency.value = 420;
+      ufoGain = actx.createGain(); ufoGain.gain.value = 0.05;
+      // wobble the pitch for a siren feel
+      const lfo = actx.createOscillator();
+      lfo.type = "sine"; lfo.frequency.value = 6;
+      const lfoG = actx.createGain(); lfoG.gain.value = 120;
+      lfo.connect(lfoG); lfoG.connect(ufoOsc.frequency);
+      ufoOsc.connect(ufoGain); ufoGain.connect(master);
+      ufoOsc.start(t); lfo.start(t);
+      ufoOsc._lfo = lfo;
+    },
+
+    stopUfo() {
+      if (ufoOsc) {
+        const t = actx.currentTime;
+        try {
+          ufoGain.gain.setTargetAtTime(0, t, 0.03);
+          ufoOsc.stop(t + 0.15);
+          ufoOsc._lfo.stop(t + 0.15);
+        } catch (e) {}
+        ufoOsc = null; ufoGain = null;
+      }
+    },
+
+    ufoShoot() {
+      if (!ensure() || muted) return;
+      const t = actx.currentTime;
+      const o = actx.createOscillator();
+      o.type = "sawtooth";
+      o.frequency.setValueAtTime(600, t);
+      o.frequency.exponentialRampToValueAtTime(150, t + 0.2);
+      const g = envGain(t, 0.08, 0.005, 0.2);
+      o.connect(g); o.start(t); o.stop(t + 0.25);
+    },
+
+    jingle(notes, step) { // arpeggio helper
+      if (!ensure() || muted) return;
+      const t0 = actx.currentTime;
+      notes.forEach((f, i) => {
+        const o = actx.createOscillator();
+        o.type = "triangle";
+        o.frequency.value = f;
+        const g = envGain(t0 + i * step, 0.15, 0.01, 0.18);
+        o.connect(g);
+        o.start(t0 + i * step); o.stop(t0 + i * step + 0.25);
+      });
+    },
+
+    levelUp()   { S.jingle([392, 494, 587, 784], 0.09); },
+    gameOver()  {
+      if (!ensure() || muted) return;
+      const t = actx.currentTime;
+      [262, 196, 131].forEach((f, i) => {
+        const o = actx.createOscillator();
+        o.type = "sawtooth";
+        o.frequency.setValueAtTime(f, t + i * 0.35);
+        o.frequency.exponentialRampToValueAtTime(f * 0.7, t + i * 0.35 + 0.4);
+        const g = actx.createGain();
+        g.gain.setValueAtTime(0.12, t + i * 0.35);
+        g.gain.exponentialRampToValueAtTime(0.001, t + i * 0.35 + 0.45);
+        o.connect(g); g.connect(master);
+        o.start(t + i * 0.35); o.stop(t + i * 0.35 + 0.5);
+      });
+    },
+    extraLife() { S.jingle([523, 659, 784, 1046], 0.07); },
+  };
+  return S;
+})();
+
+// ------------------------------------------------------------
+// INPUT
+// ------------------------------------------------------------
+const keys = {};
+let spaceLatch = false, hLatch = false;
+window.addEventListener("keydown", e => {
+  if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Space"].includes(e.code)) e.preventDefault();
+  keys[e.code] = true;
+  if (e.code === "KeyM") AudioFX.toggleMute();
+});
+window.addEventListener("keyup", e => { keys[e.code] = false; });
+const kLeft   = () => keys["ArrowLeft"];
+const kRight  = () => keys["ArrowRight"];
+const kThrust = () => keys["ArrowUp"];
+const kFire   = () => keys["Space"];
+
+// ------------------------------------------------------------
+// GAME STATE
+// ------------------------------------------------------------
+const ship = {
+  x: 0, y: 0, vx: 0, vy: 0, angle: -Math.PI / 2,
+  radius: 12, invuln: 0, dead: false, thrusting: false, alive: true
+};
+
+let bullets = [];      // {x,y,vx,vy,life}
+let asteroids = [];    // {x,y,vx,vy,size,radius,angle,spin,shape[]}
+let particles = [];    // {x,y,vx,vy,life,maxLife,color}
+let ufo = null;        // {x,y,vx,vy,shootTimer} or null
+let ufoTimer = 0;
+
+let score = 0, lives = 3, level = 1;
+let nextExtraLife = 10000;
+let state = "start";   // start | playing | gameover | paused
+let flashTimer = 0;    // screen flash on player death
+
+const SHIP_INVULN_TIME = 2.5;
+const MAX_BULLETS = 4;
+let fireCooldown = 0;
+
+function wrap(obj) {
+  if (obj.x < -obj.radius) obj.x += W + obj.radius * 2;
+  if (obj.x > W + obj.radius) obj.x -= W + obj.radius * 2;
+  if (obj.y < -obj.radius) obj.y += H + obj.radius * 2;
+  if (obj.y > H + obj.radius) obj.y -= H + obj.radius * 2;
+}
+
+function makeAsteroidShape(radius) {
+  const n = 8 + Math.floor(Math.random() * 5);
+  const shape = [];
+  for (let i = 0; i < n; i++) {
+    shape.push(rand(0.65, 1.0)); // radius multiplier per vertex
+  }
+  return shape;
+}
+
+function spawnAsteroid(size, x, y) {
+  const radii = [58, 34, 17];
+  const r = radii[size];
+  const speed = rand(30, 90 + level * 12);
+  const dir = rand(0, TAU);
+  // spawn away from ship center of screen edge-to-edge
+  if (x === undefined) {
+    const side = Math.floor(rand(0, 4));
+    if (side === 0)      { x = rand(0, W); y = -r; }
+    else if (side === 1) { x = W + r; y = rand(0, H); }
+    else if (side === 2) { x = rand(0, W); y = H + r; }
+    else                 { x = -r; y = rand(0, H); }
+    // don't spawn right on top of the ship
+    const dx = x - ship.x, dy = y - ship.y;
+    if (dx * dx + dy * dy < 200 * 200) { x = (W / 2 + rand(-300, 300)); y = (H / 2 + rand(-300, 300)); }
+  }
+  asteroids.push({
+    x, y, radius: r, size,
+    vx: Math.cos(dir) * speed + rand(-15, 15),
+    vy: Math.sin(dir) * speed + rand(-15, 15),
+    angle: rand(0, TAU), spin: rand(-1.2, 1.2),
+    shape: makeAsteroidShape(r)
+  });
+}
+
+function startLevel(lv) {
+  level = lv;
+  const count = Math.min(3 + lv * 2, 14);
+  for (let i = 0; i < count; i++) spawnAsteroid(Math.random() < 0.6 ? 2 : (Math.random() < 0.5 ? 1 : 0));
+  AudioFX.levelUp();
+}
+
+function resetShip() {
+  ship.x = W / 2; ship.y = H / 2;
+  ship.vx = 0; ship.vy = 0;
+  ship.angle = -Math.PI / 2;
+  ship.invuln = SHIP_INVULN_TIME;
+  ship.dead = false; ship.thrusting = false;
+}
+
+function startGame() {
+  score = 0; lives = 3; nextExtraLife = 10000;
+  bullets = []; particles = []; asteroids = []; ufo = null;
+  AudioFX.stopUfo();
+  startLevel(1);
+  resetShip();
+  state = "playing";
+}
+
+function splitAsteroid(a) {
+  if (a.size > 0) {
+    for (let i = 0; i < 2; i++) {
+      spawnSplit(a, a.size - 1);
+    }
+  }
+  const points = [100, 50, 20][a.size];
+  addScore(points);
+  AudioFX.explosion(a.size === 0 ? 0 : a.size === 1 ? 1 : 2);
+  burstParticles(a.x, a.y, a.radius * 1.4, "#aaa", 10 + (2 - a.size) * 6);
+}
+
+function spawnSplit(parent, size) {
+  const radii = [58, 34, 17];
+  const r = radii[size];
+  const speed = rand(50, 120 + level * 15);
+  const baseDir = Math.atan2(parent.vy, parent.vx) + rand(-1.1, 1.1);
+  asteroids.push({
+    x: parent.x + rand(-6, 6), y: parent.y + rand(-6, 6), radius: r, size,
+    vx: Math.cos(baseDir) * speed, vy: Math.sin(baseDir) * speed,
+    angle: rand(0, TAU), spin: rand(-2, 2),
+    shape: makeAsteroidShape(r)
+  });
+}
+
+function addScore(pts) {
+  score += pts;
+  if (score >= nextExtraLife) {
+    lives++;
+    nextExtraLife += 10000;
+    AudioFX.extraLife();
+  }
+}
+
+function burstParticles(x, y, spread, color, count) {
+  for (let i = 0; i < count; i++) {
+    const a = rand(0, TAU), sp = rand(20, 180);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * sp + ship.vx * 0.3, vy: Math.sin(a) * sp + ship.vy * 0.3,
+      life: rand(0.4, 1.1), maxLife: 1.1, color
+    });
+  }
+}
+
+function killShip() {
+  if (ship.invuln > 0 || ship.dead) return;
+  burstParticles(ship.x, ship.y, 30, "#fff", 40);
+  AudioFX.explosion(2);
+  AudioFX.stopUfo();
+  flashTimer = 0.25;
+  lives--;
+  ship.dead = true;
+  if (lives <= 0) {
+    setTimeout(() => { state = "gameover"; AudioFX.gameOver(); }, 900);
+  } else {
+    setTimeout(() => { if (state === "playing") resetShip(); }, 1300);
+  }
+}
+
+// ------------------------------------------------------------
+// UPDATE
+// ------------------------------------------------------------
+function update(dt) {
+  // --- start / gameover screens ---
+  if (state === "start" || state === "gameover") {
+    // idle drifting asteroids in background
+    for (const a of asteroids) { a.x += a.vx * dt; a.y += a.vy * dt; a.angle += a.spin * dt; wrap(a); }
+    stepParticles(dt);
+    if (asteroids.length < 5 && Math.random() < dt * 0.7) spawnAsteroid(Math.floor(rand(0, 3)));
+    if ((keys["Enter"] || keys["Space"]) && state === "start") { AudioFX.init(); startGame(); }
+    else if (state === "gameover" && (keys["Enter"])) startGame();
+    return;
+  }
+
+  if (keys["KeyP"]) { keys["KeyP"] = false; state = state === "paused" ? "playing" : "paused"; AudioFX.thrust(false); return; }
+  if (state !== "playing") { AudioFX.thrust(false); return; }
+
+  // --- ship control ---
+  fireCooldown = Math.max(0, fireCooldown - dt);
+  if (!ship.dead) {
+    if (kLeft())  ship.angle -= 4.2 * dt;
+    if (kRight()) ship.angle += 4.2 * dt;
+
+    ship.thrusting = kThrust();
+    if (ship.thrusting) {
+      const acc = 190;
+      ship.vx += Math.cos(ship.angle) * acc * dt;
+      ship.vy += Math.sin(ship.angle) * acc * dt;
+      // exhaust particles
+      if (Math.random() < dt * 40) {
+        const back = ship.angle + Math.PI + rand(-0.35, 0.35);
+        particles.push({
+          x: ship.x + Math.cos(back) * 14, y: ship.y + Math.sin(back) * 14,
+          vx: Math.cos(back) * rand(60, 140) + ship.vx, vy: Math.sin(back) * rand(60, 140) + ship.vy,
+          life: rand(0.25, 0.5), maxLife: 0.5, color: "#f93"
+        });
+      }
+    }
+    // friction / drag — keeps handling tight but floaty-classic
+    const drag = Math.exp(-0.6 * dt);
+    ship.vx *= drag; ship.vy *= drag;
+    const sp = Math.hypot(ship.vx, ship.vy), maxSp = 380;
+    if (sp > maxSp) { ship.vx *= maxSp / sp; ship.vy *= maxSp / sp; }
+
+    ship.x += ship.vx * dt; ship.y += ship.vy * dt;
+    wrap(ship);
+    ship.invuln = Math.max(0, ship.invuln - dt);
+
+    // fire (rate-limited, latch so holding doesn't autofire)
+    if (kFire() && !spaceLatch && bullets.length < MAX_BULLETS && fireCooldown <= 0) {
+      spaceLatch = true;
+      fireCooldown = 0.25;
+      const noseX = ship.x + Math.cos(ship.angle) * 14;
+      const noseY = ship.y + Math.sin(ship.angle) * 14;
+      bullets.push({
+        x: noseX, y: noseY, radius: 3,
+        vx: Math.cos(ship.angle) * 520 + ship.vx,
+        vy: Math.sin(ship.angle) * 520 + ship.vy,
+        life: 1.4
+      });
+      ship.vx -= Math.cos(ship.angle) * 8; // tiny recoil
+      ship.vy -= Math.sin(ship.angle) * 8;
+      AudioFX.shoot();
+    }
+    if (!kFire()) spaceLatch = false;
+
+    // hyperspace — random teleport, risky (can die in space!)
+    if (keys["KeyH"] && !hLatch) {
+      hLatch = true;
+      burstParticles(ship.x, ship.y, 25, "#8ff", 16);
+      ship.x = rand(60, W - 60); ship.y = rand(60, H - 60);
+      ship.vx = 0; ship.vy = 0;
+      ship.invuln = Math.max(ship.invuln, 0.6);
+      // small chance of materializing inside danger — check later collisions handle it
+    }
+    if (!keys["KeyH"]) hLatch = false;
+  }
+
+  AudioFX.thrust(ship.thrusting && !ship.dead);
+
+  // --- bullets ---
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt;
+    wrap(b);
+    if (b.life <= 0) bullets.splice(i, 1);
+  }
+
+  // --- asteroids ---
+  for (const a of asteroids) {
+    a.x += a.vx * dt; a.y += a.vy * dt;
+    a.angle += a.spin * dt;
+    wrap(a);
+  }
+
+  // --- UFO spawn / behavior ---
+  if (!ufo && asteroids.length > 0) {
+    ufoTimer -= dt;
+    if (ufoTimer <= 0) {
+      ufoTimer = rand(14, 26);
+      const fromLeft = Math.random() < 0.5;
+      ufo = {
+        x: fromLeft ? -30 : W + 30, y: rand(H * 0.15, H * 0.85), radius: 16,
+        vx: (fromLeft ? 1 : -1) * rand(70, 110), vy: 0,
+        dirTimer: rand(1.5, 3), shootTimer: rand(0.8, 1.6)
+      };
+      AudioFX.startUfo();
+    }
+  }
+  if (ufo) {
+    ufo.y += Math.sin(ufo.vy * 4 + performance.now() / 300) * 20 * dt; // gentle wobble
+    ufo.dirTimer -= dt;
+    if (ufo.dirTimer <= 0) { ufo.vy = rand(-1, 1); ufo.dirTimer = rand(1.5, 3); }
+    wrap(ufo);
+    // UFO shoots at ship
+    ufo.shootTimer -= dt;
+    if (ufo.shootTimer <= 0 && !ship.dead) {
+      ufo.shootTimer = rand(1.2, 2.4);
+      const ang = Math.atan2(ship.y - ufo.y, ship.x - ufo.x) + rand(-0.35, 0.35);
+      bullets.push({ x: ufo.x, y: ufo.y, radius: 3, vx: Math.cos(ang) * 260, vy: Math.sin(ang) * 260, life: 2.2 });
+      AudioFX.ufoShoot();
+    }
+    // UFO leaves screen after a while — stop sound when off far side
+    if (ufo.x < -60 || ufo.x > W + 60) { ufo = null; AudioFX.stopUfo(); }
+  } else {
+    ufoTimer -= dt * 0; // timer handled above only when no ufo
+  }
+
+  // --- collisions: bullets vs asteroids/ufo ---
+  outer:
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    let consumed = false;
+    for (const a of asteroids) {
+      if (dist2(b, a) < (a.radius + b.radius) ** 2) {
+        splitAsteroid(a);
+        asteroids.splice(asteroids.indexOf(a), 1);
+        bullets.splice(i, 1);
+        consumed = true;
+        break;
+      }
+    }
+    if (consumed) continue;
+    if (ufo && dist2(b, ufo) < (ufo.radius + b.radius) ** 2) {
+      burstParticles(ufo.x, ufo.y, 30, "#8f8", 24);
+      AudioFX.explosion(1);
+      addScore(500);
+      ufo = null; AudioFX.stopUfo();
+      bullets.splice(i, 1);
+      continue;
+    }
+    // UFO shots kill the ship (handled below via shared collision)
+  }
+
+  // --- collisions: ship vs asteroids & ufo & enemy bullets ---
+  if (!ship.dead && ship.invuln <= 0) {
+    for (const a of asteroids) {
+      if (dist2(ship, a) < (a.radius + ship.radius) ** 2) { killShip(); break; }
+    }
+    if (!ship.dead && ufo && dist2(ship, ufo) < (ufo.radius + ship.radius) ** 2) { killShip(); }
+    if (!ship.dead) {
+      for (let i = bullets.length - 1; i >= 0; i--) {
+        const b = bullets[i];
+        if (dist2(ship, b) < (b.radius + ship.radius) ** 2) {
+          burstParticles(b.x, b.y, 15, "#f66", 8);
+          bullets.splice(i, 1);
+          killShip();
+          break;
+        }
+      }
+    }
+  }
+
+  // --- next level when field cleared ---
+  if (asteroids.length === 0) startLevel(level + 1);
+
+  stepParticles(dt);
+  flashTimer = Math.max(0, flashTimer - dt);
+}
+
+function dist2(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  return dx * dx + dy * dy;
+}
+
+function stepParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= Math.exp(-1.5 * dt); p.vy *= Math.exp(-1.5 * dt);
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// ------------------------------------------------------------
+// RENDER
+// ------------------------------------------------------------
+function drawShip() {
+  if (ship.dead) return;
+  if (ship.invuln > 0 && Math.floor(ship.invuln * 8) % 2 === 0) return; // blink
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  ctx.rotate(ship.angle + Math.PI / 2);
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(0, -14);
+  ctx.lineTo(9, 10);
+  ctx.lineTo(0, 5);
+  ctx.lineTo(-9, 10);
+  ctx.closePath();
+  ctx.stroke();
+  if (ship.thrusting && Math.floor(performance.now() / 80) % 2 === 0) {
+    ctx.strokeStyle = "#f93";
+    ctx.beginPath();
+    ctx.moveTo(-5, 10); ctx.lineTo(0, 20 + rand(0, 6)); ctx.lineTo(5, 10);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawAsteroid(a) {
+  ctx.save();
+  ctx.translate(a.x, a.y);
+  ctx.rotate(a.angle);
+  ctx.strokeStyle = "#bbb";
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  const n = a.shape.length;
+  for (let i = 0; i <= n; i++) {
+    const idx = i % n;
+    const ang = (idx / n) * TAU;
+    const r = a.radius * a.shape[idx];
+    const px = Math.cos(ang) * r, py = Math.sin(ang) * r;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  // inner crater detail
+  ctx.strokeStyle = "rgba(180,180,180,0.5)";
+  ctx.beginPath();
+  ctx.arc(a.radius * 0.25, -a.radius * 0.15, a.radius * 0.22, 0, TAU);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawUfo() {
+  if (!ufo) return;
+  const { x, y } = ufo;
+  ctx.strokeStyle = "#8f8";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.ellipse(x, y, 22, 7, 0, 0, TAU); // body
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.ellipse(x, y - 3, 9, 6, 0, Math.PI, TAU); // dome
+  ctx.stroke();
+  // lights
+  for (let i = -1; i <= 1; i++) {
+    const on = Math.floor(performance.now() / 200 + i) % 3 !== 0;
+    ctx.fillStyle = on ? "#ff5" : "#664";
+    ctx.fillRect(x + i * 8 - 1.5, y + 2, 3, 3);
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    const a = p.life / p.maxLife;
+    ctx.globalAlpha = clamp(a, 0, 1);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHud() {
+  ctx.fillStyle = "#fff";
+  ctx.font = "20px 'Courier New', monospace";
+  ctx.textAlign = "left";
+  ctx.fillText(String(score).padStart(6, "0"), 18, 32);
+  // lives as mini ships
+  for (let i = 0; i < Math.min(lives, 6); i++) {
+    ctx.save();
+    ctx.translate(30 + i * 24, 58);
+    ctx.rotate(-Math.PI / 2 + Math.PI); // point up: -PI/2 base, draw simple
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(0, -9); ctx.lineTo(6, 7); ctx.lineTo(0, 4); ctx.lineTo(-6, 7);
+    ctx.closePath(); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.textAlign = "right";
+  ctx.fillText("LEVEL " + level, W - 18, 32);
+  if (AudioFX.muted) {
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#f55";
+    ctx.fillText("MUTED", W / 2, 32);
+  }
+}
+
+function drawCentered(text, y, size, color) {
+  ctx.fillStyle = color || "#fff";
+  ctx.font = size + "px 'Courier New', monospace";
+  ctx.textAlign = "center";
+  ctx.fillText(text, W / 2, y);
+}
+
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  // subtle starfield (static, cheap)
+  ctx.fillStyle = "rgba(255,255,255,0.35)";
+  for (const s of STARFIELD) ctx.fillRect(s[0], s[1], s[2], s[2]);
+
+  if (flashTimer > 0) {
+    ctx.fillStyle = "rgba(255,255,255," + (flashTimer * 1.2).toFixed(3) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  for (const a of asteroids) drawAsteroid(a);
+  ctx.fillStyle = "#ff5";
+  for (const b of bullets) {
+    ctx.beginPath(); ctx.arc(b.x, b.y, 2.4, 0, TAU); ctx.fill();
+  }
+  drawUfo();
+  drawParticles();
+  if (state !== "start") drawShip();
+
+  if (state === "playing" || state === "paused") {
+    drawHud();
+    if (state === "paused") {
+      ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fillRect(0, 0, W, H);
+      drawCentered("PAUSED", H / 2 - 10, 34, "#fff");
+      drawCentered("press P to resume", H / 2 + 30, 16, "#aaa");
+    }
+  } else if (state === "start") {
+    ctx.fillStyle = "rgba(0,0,0,0.4)"; ctx.fillRect(0, 0, W, H);
+    drawCentered("ASTEROIDS", H * 0.32, 64, "#fff");
+    const blink = Math.floor(performance.now() / 500) % 2 === 0;
+    if (blink) drawCentered("PRESS ENTER OR SPACE TO START", H * 0.5, 18, "#ff5");
+    drawCentered("arrows: rotate + thrust   space: fire   H: hyperspace", H * 0.62, 14, "#aaa");
+    drawCentered("P: pause   M: mute", H * 0.67, 14, "#aaa");
+  } else if (state === "gameover") {
+    ctx.fillStyle = "rgba(0,0,0,0.5)"; ctx.fillRect(0, 0, W, H);
+    drawCentered("GAME OVER", H * 0.38, 46, "#f55");
+    drawCentered("SCORE  " + score, H * 0.5, 22, "#fff");
+    const blink = Math.floor(performance.now() / 500) % 2 === 0;
+    if (blink) drawCentered("PRESS ENTER TO RESTART", H * 0.62, 18, "#ff5");
+  }
+}
+
+// static starfield generated once for the current window size
+let STARFIELD = [];
+function regenStars() {
+  STARFIELD = [];
+  const n = Math.floor((W * H) / 9000);
+  for (let i = 0; i < n; i++) {
+    STARFIELD.push([rand(0, W), rand(0, H), Math.random() < 0.15 ? 2 : 1]);
+  }
+}
+regenStars();
+window.addEventListener("resize", () => { regenStars(); });
+
+// ------------------------------------------------------------
+// MAIN LOOP — fixed-step physics with render interpolation-free smoothing
+// ------------------------------------------------------------
+let last = performance.now();
+const FIXED_STEP = 1 / 120; // physics at 120 Hz for smooth, stable motion
+let accumulator = 0;
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = (now - last) / 1000;
+  last = now;
+  if (dt > 0.25) dt = 0.25; // tab-away protection
+  accumulator += dt;
+  while (accumulator >= FIXED_STEP) {
+    update(FIXED_STEP);
+    accumulator -= FIXED_STEP;
+  }
+  render();
+}
+requestAnimationFrame(frame);
+
+// seed a few background rocks on the start screen
+for (let i = 0; i < 5; i++) spawnAsteroid(Math.floor(rand(0, 3)));
+</script>
+</body>
+</html>
