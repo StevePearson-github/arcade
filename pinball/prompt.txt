@@ -1,0 +1,1 @@
+can you create a fully playable pinball arcade game? (you might not be able to do everything in 1 step - be mindful of the 64k context window)
