@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>NEON PINBALL</title>
+<style>
+  html,body{margin:0;padding:0;background:#101018;height:100%;overflow:hidden;
+    display:flex;align-items:center;justify-content:center;font-family:monospace;}
+  #wrap{position:relative;}
+  canvas{display:block;background:#000;border-radius:12px;
+    box-shadow:0 0 40px rgba(80,60,255,.35), inset 0 0 60px rgba(0,0,0,.8);}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="448" height="768"></canvas></div>
+<script>
+"use strict";
+// ============================================================
+// NEON PINBALL — a self-contained arcade pinball table.
+// Controls:
+//   Z / <-        left flipper
+//   ? / ->        right flipper (also M)
+//   SPACE / DOWN  hold to charge plunger, release to launch
+//   N / UP        nudge the table (careful: TILT!)
+//   ENTER         start / restart game
+// ============================================================
+
+const W = 448, H = 768;
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+
+// ---------- audio ----------
+let AC = null;
+function audio(){ if(!AC){ try{ AC = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} } return AC; }
+function beep(freq, dur, type, vol, slide){
+  const ac = audio(); if(!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || "square"; o.frequency.value = freq;
+  if(slide) o.frequency.exponentialRampToValueAtTime(Math.max(40,slide), ac.currentTime+dur);
+  g.gain.value = vol || 0.08;
+  g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime+dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime+dur);
+}
+
+// ---------- geometry helpers ----------
+function seg(x1,y1,x2,y2,e,kick,score){ return {x1,y1,x2,y2,e:e==null?0.45:e, kick:kick||0, score:score||0, cool:0}; }
+
+const CX = 216; // visual center of flipper area
+
+// static walls (segments)
+const walls = [
+  // left outer wall + top-left arch handled by arc segments below
+  seg(398,252,398,768,0.3),          // launch lane inner wall (top kept clear of the gate: no wedge pocket)
+  seg(398,752,436,752,0.15),         // launch lane floor (ball rests on plunger)
+  seg(14,540,146,708,0.35),          // left guide to flipper
+  seg(398,540,286,708,0.35),         // right guide to flipper
+];
+// side walls connecting arch ends down
+walls.push(seg(14,205,14,540,0.3));
+walls.push(seg(434,205,434,768,0.3));
+// top arch: elliptical polyline (14,210) over apex (~224,28) to (434,210).
+// Spans the launch lane too, so a launched ball rides the underside left into the playfield.
+(function(){
+  const n = 16;
+  let px = 14, py = 210;
+  for(let i=1;i<=n;i++){
+    const th = Math.PI - (i/n)*Math.PI; // pi -> 0 (left to right)
+    const x = 224 + 210*Math.cos(th);
+    const y = 210 - 158*Math.sin(th); // apex y=52: stays below the HUD bar (y<44)
+    walls.push(seg(px,py,x,y,0.3));
+    px=x; py=y;
+  }
+})();
+
+// bumper posts (circles with pop kick)
+const bumpers = [
+  {x:170,y:270,r:21,score:150,cool:0,flash:0},
+  {x:284,y:250,r:21,score:150,cool:0,flash:0},
+  {x:226,y:352,r:21,score:150,cool:0,flash:0},
+];
+// static metal posts (no score)
+const posts = [
+  {x:96,y:430,r:8},{x:340,y:430,r:8},{x:226,y:130,r:7},
+];
+
+// slingshots: triangle of 3 segments; the inner face kicks
+// kept clear of the side guides (y bottom = 576) so the ball can never wedge in a V-corner
+const slings = [
+  {pts:[[120,496],[172,576],[120,576]], face:0, flash:0, cool:0},
+  {pts:[[312,496],[260,576],[312,576]], face:1, flash:0, cool:0},
+];
+const slingSegs = [];
+for(const s of slings){
+  const p = s.pts;
+  const segs = [
+    seg(p[0][0],p[0][1],p[1][0],p[1][1],0.4,420,10), // kicking face
+    seg(p[1][0],p[1][1],p[2][0],p[2][1],0.35),
+    seg(p[2][0],p[2][1],p[0][0],p[0][1],0.35),
+  ];
+  segs.sling = s; segs.isFace = true;
+  slingSegs.push(...segs);
+}
+
+// drop targets (AABBs) on the left
+const targets = [
+  {x:44,y:360,w:10,h:26,up:true},
+  {x:44,y:392,w:10,h:26,up:true},
+  {x:44,y:424,w:10,h:26,up:true},
+];
+let targetReset = 0;
+
+// rollover lanes (sensors) top-middle
+const rollovers = [
+  {x:170,y:180,r:12,lit:false},
+  {x:214,y:162,r:12,lit:false},
+  {x:258,y:180,r:12,lit:false},
+];
+
+// flippers
+const FL = 76, FHW = 7; // length, half-thickness
+const flippers = [
+  {px:146,py:644,rest:0.78,up:-0.52,a:0.78,prev:0.78,side:"L"},
+  {px:286,py:644,rest:Math.PI-0.78,up:Math.PI+0.52,a:Math.PI-0.78,prev:Math.PI-0.78,side:"R"},
+];
+
+// one-way gate flap (top of launch lane)
+// gate overhangs the wall top (left end at x=390) so a short-launched ball
+// always rolls off the gate into the playfield instead of wedging at the corner
+const gateSeg = {x1:390,y1:256,x2:434,y2:216,e:0.3,kick:0,score:0,cool:0};
+
+// plunger / launch lane
+const LANE_X = 416; // ball center x in lane
+let plungerCharge = 0, plungerHeld = false;
+
+// ---------- game state ----------
+const ball = {x:LANE_X, y:724, vx:0, vy:0, r:8};
+let state = "attract"; // attract | play | over
+let score=0, highscore=+(localStorage.getItem("pinball_high")||0), ballsLeft=3;
+let launched=false, ballSave=0, tilted=false, tiltMeter=0;
+let msg="", msgT=0;
+const popups = [];
+
+function setMsg(t,d){ msg=t; msgT=d||1.5; }
+
+function resetBall(onPlunger){
+  ball.x = onPlunger?LANE_X:216; ball.y = onPlunger?744:80;
+  ball.vx=0; ball.vy=0; launched=false; tilted=false; tiltMeter=0;
+  plungerCharge=0;
+}
+function newGame(){
+  score=0; ballsLeft=3; state="play";
+  rollovers.forEach(r=>r.lit=false); targets.forEach(t=>t.up=true);
+  resetBall(true); setMsg("BALL 1",1.2);
+}
+
+// ---------- input ----------
+const keys = {};
+addEventListener("keydown", e=>{
+  if(e.repeat) return;
+  keys[e.key] = true;
+  audio();
+  if(e.key==="Enter"){ if(state!=="play") newGame(); }
+  if(state==="play" && !tilted){
+    if(e.key==="z"||e.key==="Z"||e.key==="ArrowLeft") flipSound();
+    if(e.key==="/"||e.key==="?"||e.key==="m"||e.key==="M"||e.key==="ArrowRight") flipSound();
+  }
+  if((e.key==="n"||e.key==="N"||e.key==="ArrowUp") && state==="play" && !tilted) nudge();
+  if(e.key===" "){ plungerHeld=true; e.preventDefault(); }
+  if(e.key==="ArrowDown") e.preventDefault();
+});
+addEventListener("keyup", e=>{
+  keys[e.key]=false;
+  if(e.key===" "){ releasePlunger(); }
+});
+// simple touch/mouse zones: left third = left flipper, right third = right, middle bottom = plunger
+cv.addEventListener("pointerdown", e=>{ audio();
+  const rect=cv.getBoundingClientRect();
+  const x=(e.clientX-rect.left)/rect.width;
+  if(state!=="play"){ newGame(); return; }
+  if(x<0.34){ keys["ArrowLeft"]=true; flipSound(); }
+  else if(x>0.66){ keys["ArrowRight"]=true; flipSound(); }
+  else { plungerHeld=true; }
+});
+cv.addEventListener("pointerup", ()=>{ keys["ArrowLeft"]=false; keys["ArrowRight"]=false; releasePlunger(); });
+
+function flipSound(){ beep(140,0.05,"triangle",0.06,60); }
+function nudge(){
+  ball.vx += (Math.random()-0.5)*120; ball.vy -= 40;
+  tiltMeter += 28;
+  beep(70,0.06,"sine",0.1);
+  if(tiltMeter>=100){ tilted=true; setMsg("TILT!",2.5); beep(90,0.6,"sawtooth",0.12,40); }
+  else if(tiltMeter>=60) setMsg("DANGER!",1);
+}
+function releasePlunger(){
+  if(!plungerHeld) return;
+  plungerHeld=false;
+  if(state==="play" && Math.abs(ball.x-LANE_X)<14 && ball.y>730){
+    const c = plungerCharge;
+    ball.vy = -(950+650*c) - Math.random()*40;
+    ball.vx = (Math.random()-0.5)*20;
+    beep(90,0.15,"sine",0.12);
+  }
+  plungerCharge=0;
+}
+
+// ---------- physics ----------
+const G = 1200, MAXV = 1700, SUB = 8;
+
+function collideSeg(s, dt){
+  // closest point on segment to ball
+  const dx=s.x2-s.x1, dy=s.y2-s.y1;
+  const len2=dx*dx+dy*dy || 1e-9;
+  let t=((ball.x-s.x1)*dx+(ball.y-s.y1)*dy)/len2;
+  t=Math.max(0,Math.min(1,t));
+  const px=s.x1+dx*t, py=s.y1+dy*t;
+  let nx=ball.x-px, ny=ball.y-py;
+  const d=Math.hypot(nx,ny);
+  if(d>=ball.r) return false;
+  if(d<1e-6){ nx=0; ny=-1; } else { nx/=d; ny/=d; }
+  ball.x += nx*(ball.r-d); ball.y += ny*(ball.r-d);
+  const vn = ball.vx*nx+ball.vy*ny;
+  if(vn<0){
+    ball.vx -= (1+s.e)*vn*nx;
+    ball.vy -= (1+s.e)*vn*ny;
+    if(s.kick && s.cool<=0){
+      ball.vx += nx*s.kick; ball.vy += ny*s.kick;
+      if(s.score){ addScore(s.score); if(s.sling) s.sling.flash=0.15; beep(520,0.07,"square",0.09,300); }
+      s.cool=0.12;
+    }
+  }
+  return true;
+}
+
+function collideCircle(c, isBumper){
+  let nx=ball.x-c.x, ny=ball.y-c.y;
+  const d=Math.hypot(nx,ny), min=ball.r+c.r;
+  if(d>=min||d<1e-6) return false;
+  nx/=d; ny/=d;
+  ball.x=c.x+nx*min; ball.y=c.y+ny*min;
+  const vn=ball.vx*nx+ball.vy*ny;
+  if(vn<0){ ball.vx-=1.6*vn*nx; ball.vy-=1.6*vn*ny; }
+  if(isBumper && c.cool<=0){
+    ball.vx += nx*280; ball.vy += ny*280;
+    addScore(c.score); c.flash=0.18; c.cool=0.1;
+    beep(300+Math.random()*500,0.06,"square",0.09);
+  }
+  return true;
+}
+
+function collideAABB(t){
+  if(!t.up) return false;
+  const cx=Math.max(t.x,Math.min(ball.x,t.x+t.w));
+  const cy=Math.max(t.y,Math.min(ball.y,t.y+t.h));
+  let nx=ball.x-cx, ny=ball.y-cy;
+  const d=Math.hypot(nx,ny);
+  if(d>=ball.r) return false;
+  if(d<1e-6){ // deep inside: push out horizontally
+    ball.x = (ball.x < t.x+t.w/2)? t.x-ball.r : t.x+t.w+ball.r; return true;
+  }
+  nx/=d; ny/=d;
+  ball.x=cx+nx*ball.r; ball.y=cy+ny*ball.r;
+  const vn=ball.vx*nx+ball.vy*ny;
+  if(vn<0){
+    ball.vx-=1.4*vn*nx; ball.vy-=1.4*vn*ny;
+    if(Math.abs(vn)>50){
+      t.up=false; addScore(350); beep(880,0.1,"sine",0.1,1200);
+      if(targets.every(q=>!q.up)){ addScore(2500); setMsg("TARGETS +2500",1.4); targetReset=1; }
+    }
+  }
+  return true;
+}
+
+function collideFlipper(f, dt){
+  const tipx=f.px+FL*Math.cos(f.a), tipy=f.py+FL*Math.sin(f.a);
+  // closest point on flipper capsule
+  const dx=tipx-f.px, dy=tipy-f.py;
+  const len2=dx*dx+dy*dy||1e-9;
+  let t=((ball.x-f.px)*dx+(ball.y-f.py)*dy)/len2;
+  t=Math.max(0,Math.min(1,t));
+  const px=f.px+dx*t, py=f.py+dy*t;
+  let nx=ball.x-px, ny=ball.y-py;
+  const d=Math.hypot(nx,ny), min=ball.r+FHW;
+  if(d>=min||d<1e-6) return false;
+  nx/=d; ny/=d;
+  ball.x=px+nx*min; ball.y=py+ny*min;
+  // surface velocity of flipper at contact point (rotation about pivot)
+  const omega=(f.a-f.prev)/dt;
+  const rx=px-f.px, ry=py-f.py;
+  const ux=-omega*ry, uy=omega*rx;
+  const rvx=ball.vx-ux, rvy=ball.vy-uy;
+  const vn=rvx*nx+rvy*ny;
+  if(vn<0){
+    const e=0.42;
+    ball.vx-=(1+e)*vn*nx; ball.vy-=(1+e)*vn*ny;
+    // small tangential scrape
+    ball.vx*=0.985; ball.vy*=0.985;
+  }
+  return true;
+}
+
+function addScore(n){
+  score+=n;
+  if(score>highscore){ highscore=score; localStorage.setItem("pinball_high",highscore); }
+  popups.push({x:ball.x,y:ball.y-14,t:"+"+n,life:0.8});
+}
+
+function physStep(dt){
+  // flippers move
+  for(const f of flippers){
+    f.prev=f.a;
+    let target;
+    if(f.side==="L") target=(keys["z"]||keys["Z"]||keys["ArrowLeft"]&&!tilted)?f.up:f.rest;
+    else target=(keys["/"]||keys["?"]||keys["m"]||keys["M"]||keys["ArrowRight"]&&!tilted)?f.up:f.rest;
+    if(tilted) target=f.rest;
+    const speed=22;
+    const diff=target-f.a;
+    const step=Math.sign(diff)*Math.min(Math.abs(diff),speed*dt);
+    f.a+=step;
+  }
+  // plunger charge
+  if(plungerHeld && !launched){ plungerCharge=Math.min(1,plungerCharge+dt*1.4); }
+
+  ball.vy += G*dt;
+  const sp=Math.hypot(ball.vx,ball.vy);
+  if(sp>MAXV){ ball.vx*=MAXV/sp; ball.vy*=MAXV/sp; }
+  // slight rolling/air friction so bumper kicks can't sustain endless bouncing
+  ball.vx*=0.9995; ball.vy*=0.9995;
+  ball.x+=ball.vx*dt; ball.y+=ball.vy*dt;
+
+  // one-way gate above the launch lane: solid only for falling balls,
+  // so a launched ball passes up but playfield balls bounce back onto the table
+  const segsNow = (ball.vy>0 && ball.y<280) ? walls.concat([gateSeg]) : walls;
+  for(const s of segsNow) collideSeg(s,dt);
+  for(const s of slingSegs) collideSeg(s,dt);
+  for(const b of bumpers) collideCircle(b,true);
+  for(const p of posts) collideCircle(p,false);
+  for(const t of targets) collideAABB(t);
+  for(const f of flippers) collideFlipper(f,dt);
+
+  // rollovers (sensors)
+  for(const r of rollovers){
+    if(Math.hypot(ball.x-r.x,ball.y-r.y)<r.r+ball.r*0.4 && !r.lit){
+      r.lit=true; addScore(250); beep(660,0.08,"sine",0.07);
+      if(rollovers.every(q=>q.lit)){ addScore(1500); setMsg("LANES +1500",1.4); rollovers.forEach(q=>q.lit=false); }
+    }
+  }
+
+  // entered playfield?
+  if(!launched && ball.x<390 && ball.y<700){ launched=true; ballSave=6; }
+  if(launched && ballSave>0) ballSave-=dt;
+
+  // drain
+  if(ball.y>H+20){
+    if(launched && ballSave>0){
+      setMsg("BALL SAVE!",1.5); beep(500,0.2,"sine",0.1,900);
+      resetBall(true); ballSave=0;
+    } else {
+      ballsLeft--;
+      beep(200,0.5,"sawtooth",0.1,60);
+      if(ballsLeft<=0){ state="over"; resetBall(true); setMsg("GAME OVER",99); }
+      else { resetBall(true); setMsg("BALL "+(4-ballsLeft),1.2); }
+    }
+  }
+}
+
+// ---------- render ----------
+function drawTable(){
+  // background
+  const g=ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,"#1a1030"); g.addColorStop(0.5,"#141828"); g.addColorStop(1,"#0c1018");
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+
+  // outer frame glow lines: draw walls
+  ctx.lineCap="round";
+  for(const s of walls){
+    ctx.strokeStyle="#5a6a8a"; ctx.lineWidth=5;
+    ctx.beginPath(); ctx.moveTo(s.x1,s.y1); ctx.lineTo(s.x2,s.y2); ctx.stroke();
+    ctx.strokeStyle="#9fb4d8"; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(s.x1,s.y1); ctx.lineTo(s.x2,s.y2); ctx.stroke();
+  }
+
+  // slingshots
+  for(const s of slings){
+    ctx.beginPath();
+    ctx.moveTo(s.pts[0][0],s.pts[0][1]);
+    ctx.lineTo(s.pts[1][0],s.pts[1][1]);
+    ctx.lineTo(s.pts[2][0],s.pts[2][1]);
+    ctx.closePath();
+    ctx.fillStyle=s.flash>0?"#ffffff":"#c33bff";
+    ctx.fill();
+    ctx.strokeStyle="#e9b6ff"; ctx.lineWidth=2; ctx.stroke();
+  }
+
+  // bumpers
+  for(const b of bumpers){
+    const bg=ctx.createRadialGradient(b.x,b.y,2,b.x,b.y,b.r);
+    if(b.flash>0){ bg.addColorStop(0,"#fff"); bg.addColorStop(1,"#ff5a5a"); }
+    else { bg.addColorStop(0,"#ffd9a0"); bg.addColorStop(0.6,"#ff7b3a"); bg.addColorStop(1,"#a33010"); }
+    ctx.beginPath(); ctx.arc(b.x,b.y,b.r,0,7); ctx.fillStyle=bg; ctx.fill();
+    ctx.strokeStyle="#ffcf9f"; ctx.lineWidth=2.5; ctx.stroke();
+    ctx.beginPath(); ctx.arc(b.x,b.y,b.r*0.45,0,7); ctx.strokeStyle="rgba(255,255,255,.5)"; ctx.lineWidth=1.5; ctx.stroke();
+  }
+  // posts
+  for(const p of posts){
+    const bg=ctx.createRadialGradient(p.x-2,p.y-2,1,p.x,p.y,p.r);
+    bg.addColorStop(0,"#fff"); bg.addColorStop(1,"#789");
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,7); ctx.fillStyle=bg; ctx.fill();
+  }
+
+  // rollovers
+  for(const r of rollovers){
+    ctx.beginPath(); ctx.arc(r.x,r.y,r.r*0.6,0,7);
+    ctx.fillStyle=r.lit?"#3aff8e":"rgba(120,140,160,.35)";
+    ctx.fill();
+    ctx.strokeStyle=r.lit?"#bfffdd":"#5a6a8a"; ctx.lineWidth=2; ctx.stroke();
+  }
+
+  // drop targets
+  for(const t of targets){
+    ctx.fillStyle=t.up?"#ff4040":"#3a2020";
+    ctx.fillRect(t.x,t.y,t.w,t.h);
+    ctx.strokeStyle=t.up?"#ffb0b0":"#553333"; ctx.lineWidth=1.5;
+    ctx.strokeRect(t.x,t.y,t.w,t.h);
+  }
+
+  // plunger
+  const py=758+plungerCharge*30;
+  ctx.fillStyle="#8a94aa"; ctx.fillRect(404,py,24,H-py);
+  ctx.fillStyle="#cdd6e8"; ctx.fillRect(402,py-6,28,8);
+  // lane arrow hint
+  if(!launched && state==="play"){
+    ctx.fillStyle="rgba(255,255,120,"+(0.4+0.3*Math.sin(performance.now()/200))+")";
+    ctx.font="16px monospace"; ctx.textAlign="center";
+    ctx.fillText("HOLD",LANE_X,700); ctx.fillText("SPACE",LANE_X,716);
+  }
+
+  // flippers
+  for(const f of flippers){
+    const tx=f.px+FL*Math.cos(f.a), ty=f.py+FL*Math.sin(f.a);
+    ctx.lineCap="round";
+    ctx.strokeStyle="#302818"; ctx.lineWidth=FHW*2+4;
+    ctx.beginPath(); ctx.moveTo(f.px,f.py); ctx.lineTo(tx,ty); ctx.stroke();
+    const fg=ctx.createLinearGradient(f.px,f.py,tx,ty);
+    fg.addColorStop(0,"#ffe27a"); fg.addColorStop(1,"#ff9d2e");
+    ctx.strokeStyle=fg; ctx.lineWidth=FHW*2;
+    ctx.beginPath(); ctx.moveTo(f.px,f.py); ctx.lineTo(tx,ty); ctx.stroke();
+    ctx.beginPath(); ctx.arc(f.px,f.py,FHW,0,7); ctx.fillStyle="#ffd45a"; ctx.fill();
+  }
+
+  // ball
+  if(state==="play"||state==="over"){
+    const bg=ctx.createRadialGradient(ball.x-3,ball.y-3,1,ball.x,ball.y,ball.r);
+    bg.addColorStop(0,"#ffffff"); bg.addColorStop(0.5,"#c8d0dc"); bg.addColorStop(1,"#6a7482");
+    ctx.beginPath(); ctx.arc(ball.x,ball.y,ball.r,0,7); ctx.fillStyle=bg; ctx.fill();
+  }
+
+  // popups
+  ctx.textAlign="center"; ctx.font="bold 13px monospace";
+  for(const p of popups){
+    ctx.fillStyle="rgba(255,255,160,"+Math.max(0,p.life/0.8)+")";
+    ctx.fillText(p.t,p.x,p.y-(0.8-p.life)*40);
+  }
+
+  // HUD
+  ctx.fillStyle="#0a0c14"; ctx.fillRect(0,0,W,44);
+  ctx.strokeStyle="#334"; ctx.strokeRect(0,0,W,44);
+  ctx.textAlign="left"; ctx.font="bold 15px monospace";
+  ctx.fillStyle="#8ff"; ctx.fillText("SCORE "+score,12,18);
+  ctx.fillStyle="#fa8"; ctx.fillText("HIGH  "+highscore,12,36);
+  ctx.textAlign="right";
+  ctx.fillStyle="#ffd45a"; ctx.fillText("BALLS "+Math.max(0,ballsLeft),W-12,18);
+  if(tilted){ ctx.fillStyle="#f44"; ctx.fillText("TILT",W-12,36); }
+  else if(tiltMeter>0){ ctx.fillStyle=tiltMeter>60?"#f80":"#886"; ctx.fillText("TILT "+Math.round(tiltMeter),W-12,36); }
+
+  // ball save indicator
+  if(launched&&ballSave>0&&state==="play"){
+    ctx.textAlign="center"; ctx.fillStyle="#3aff8e"; ctx.font="bold 12px monospace";
+    ctx.fillText("BALL SAVE "+ballSave.toFixed(0),216,58);
+  }
+
+  // center messages
+  if(msgT>0){
+    ctx.textAlign="center"; ctx.font="bold 30px monospace";
+    ctx.fillStyle="rgba(255,255,255,"+Math.min(1,msgT)+")";
+    ctx.shadowColor="#8ff"; ctx.shadowBlur=16;
+    ctx.fillText(msg,224,420);
+    ctx.shadowBlur=0;
+  }
+
+  if(state==="attract"){
+    ctx.fillStyle="rgba(0,0,20,.72)"; ctx.fillRect(0,0,W,H);
+    ctx.textAlign="center";
+    ctx.fillStyle="#8ff"; ctx.font="bold 40px monospace";
+    ctx.shadowColor="#48f"; ctx.shadowBlur=20;
+    ctx.fillText("NEON PINBALL",224,260);
+    ctx.shadowBlur=0;
+    ctx.font="15px monospace"; ctx.fillStyle="#cde";
+    ctx.fillText("Z / <   left flipper",224,340);
+    ctx.fillText("? / >   right flipper",224,364);
+    ctx.fillText("SPACE     plunger (hold = power)",224,388);
+    ctx.fillText("N           nudge  (beware tilt!)",224,412);
+    ctx.fillStyle="#ffd45a";
+    ctx.globalAlpha=0.5+0.5*Math.sin(performance.now()/300);
+    ctx.font="bold 20px monospace";
+    ctx.fillText("PRESS ENTER TO PLAY",224,480);
+    ctx.globalAlpha=1;
+    ctx.fillStyle="#fa8"; ctx.font="13px monospace";
+    ctx.fillText("HIGH SCORE  "+highscore,224,540);
+  }
+  if(state==="over"){
+    ctx.fillStyle="rgba(0,0,20,.7)"; ctx.fillRect(0,60,W,320);
+    ctx.textAlign="center"; ctx.fillStyle="#f66"; ctx.font="bold 34px monospace";
+    ctx.fillText("GAME OVER",224,300);
+    ctx.fillStyle="#fff"; ctx.font="18px monospace";
+    ctx.fillText("FINAL SCORE  "+score,224,340);
+    if(score>=highscore&&score>0){ ctx.fillStyle="#ffd45a"; ctx.fillText("NEW HIGH SCORE!",224,368); }
+    ctx.fillStyle="#8ff"; ctx.font="bold 16px monospace";
+    ctx.globalAlpha=0.5+0.5*Math.sin(performance.now()/300);
+    ctx.fillText("PRESS ENTER TO PLAY AGAIN",224,410);
+    ctx.globalAlpha=1;
+  }
+}
+
+// ---------- main loop ----------
+let last=performance.now();
+function frame(now){
+  let dt=(now-last)/1000; last=now;
+  if(dt>0.05) dt=0.05;
+  msgT-=dt; tiltMeter=Math.max(0,tiltMeter-dt*9);
+  for(const s of slingSegs){ if(s.cool>0)s.cool-=dt; }
+  for(const b of bumpers){ if(b.cool>0)b.cool-=dt; if(b.flash>0)b.flash-=dt; }
+  for(const s of slings){ if(s.flash>0)s.flash-=dt; }
+  for(let i=popups.length-1;i>=0;i--){ popups[i].life-=dt; if(popups[i].life<=0)popups.splice(i,1); }
+  if(targetReset>0){ targetReset-=dt; if(targetReset<=0) targets.forEach(t=>t.up=true); }
+
+  if(state==="play"){
+    const h=dt/SUB;
+    for(let i=0;i<SUB;i++) physStep(h);
+  }
+  drawTable();
+  requestAnimationFrame(frame);
+}
+resetBall(true);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
