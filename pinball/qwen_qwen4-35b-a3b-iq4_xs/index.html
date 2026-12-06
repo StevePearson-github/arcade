@@ -53,11 +53,11 @@ const walls = [
   // left outer wall + top-left arch handled by arc segments below
   seg(398,252,398,768,0.3),          // launch lane inner wall (top kept clear of the gate: no wedge pocket)
   seg(398,752,436,752,0.15),         // launch lane floor (ball rests on plunger)
-  seg(14,540,146,708,0.35),          // left guide to flipper
-  seg(398,540,286,708,0.35),         // right guide to flipper
+  seg(14,520,152,648,0.35),          // left rail: ends ON the pivot (146,644) so no passage opens under the rail end, even mid-flip; ball feeds onto the flipper base
+  seg(398,520,280,648,0.35),         // right rail: mirror — ends ON the right pivot (286,644), seals the behind-flipper gap
 ];
 // side walls connecting arch ends down
-walls.push(seg(14,205,14,540,0.3));
+walls.push(seg(14,205,14,780,0.3));  // left outer wall runs to the bottom: no open void below the rail
 walls.push(seg(434,205,434,768,0.3));
 // top arch: elliptical polyline (14,210) over apex (~224,28) to (434,210).
 // Spans the launch lane too, so a launched ball rides the underside left into the playfield.
