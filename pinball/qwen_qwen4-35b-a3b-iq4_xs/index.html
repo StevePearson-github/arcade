@@ -84,19 +84,18 @@ const posts = [
   {x:96,y:430,r:8},{x:340,y:430,r:8},{x:226,y:130,r:7},
 ];
 
-// slingshots: triangle of 3 segments; the inner face kicks
-// kept clear of the side guides (y bottom = 576) so the ball can never wedge in a V-corner
+// slingshots: each is a steep rubber kick face (a single segment). No horizontal
+// shelf and no acute notch exists anywhere on top, so a ball can never come to
+// rest here — it either gets kicked or funnels down to the flippers / drain.
 const slings = [
-  {pts:[[120,496],[172,576],[120,576]], face:0, flash:0, cool:0},
-  {pts:[[312,496],[260,576],[312,576]], face:1, flash:0, cool:0},
+  {pts:[[120,496],[172,578]], flash:0, cool:0},
+  {pts:[[312,496],[260,578]], flash:0, cool:0},
 ];
 const slingSegs = [];
 for(const s of slings){
   const p = s.pts;
   const segs = [
     seg(p[0][0],p[0][1],p[1][0],p[1][1],0.4,420,10), // kicking face
-    seg(p[1][0],p[1][1],p[2][0],p[2][1],0.35),
-    seg(p[2][0],p[2][1],p[0][0],p[0][1],0.35),
   ];
   segs.sling = s; segs.isFace = true;
   slingSegs.push(...segs);
@@ -139,13 +138,14 @@ let state = "attract"; // attract | play | over
 let score=0, highscore=+(localStorage.getItem("pinball_high")||0), ballsLeft=3;
 let launched=false, ballSave=0, tilted=false, tiltMeter=0;
 let msg="", msgT=0;
+let restTimer = 0; // ball-search: seconds the ball has been motionless
 const popups = [];
 
 function setMsg(t,d){ msg=t; msgT=d||1.5; }
 
 function resetBall(onPlunger){
   ball.x = onPlunger?LANE_X:216; ball.y = onPlunger?744:80;
-  ball.vx=0; ball.vy=0; launched=false; tilted=false; tiltMeter=0;
+  ball.vx=0; ball.vy=0; launched=false; tilted=false; tiltMeter=0; restTimer=0;
   plungerCharge=0;
 }
 function newGame(){
@@ -321,6 +321,19 @@ function physStep(dt){
   // plunger charge
   if(plungerHeld && !launched){ plungerCharge=Math.min(1,plungerCharge+dt*1.4); }
 
+  // ball search: real cabinets kick the table free when a ball wedges.
+  // If the ball is motionless somewhere in play for ~2s, give it a nudge.
+  {
+    const sp = Math.hypot(ball.vx,ball.vy);
+    if(launched && state==="play" && sp<25 && ball.y>60 && ball.y<740) restTimer+=dt;
+    else restTimer=0;
+    if(restTimer>1.8){
+      restTimer=0;
+      ball.vx += (Math.random()-0.5)*90; ball.vy -= 70;
+      beep(60,0.08,"sine",0.09);
+    }
+  }
+
   ball.vy += G*dt;
   const sp=Math.hypot(ball.vx,ball.vy);
   if(sp>MAXV){ ball.vx*=MAXV/sp; ball.vy*=MAXV/sp; }
@@ -380,16 +393,17 @@ function drawTable(){
     ctx.beginPath(); ctx.moveTo(s.x1,s.y1); ctx.lineTo(s.x2,s.y2); ctx.stroke();
   }
 
-  // slingshots
+  // slingshots: thick neon rubber bars along the kick face
   for(const s of slings){
-    ctx.beginPath();
-    ctx.moveTo(s.pts[0][0],s.pts[0][1]);
-    ctx.lineTo(s.pts[1][0],s.pts[1][1]);
-    ctx.lineTo(s.pts[2][0],s.pts[2][1]);
-    ctx.closePath();
-    ctx.fillStyle=s.flash>0?"#ffffff":"#c33bff";
-    ctx.fill();
-    ctx.strokeStyle="#e9b6ff"; ctx.lineWidth=2; ctx.stroke();
+    const p = s.pts;
+    if(s.flash>0){
+      ctx.strokeStyle="rgba(255,255,255,.35)"; ctx.lineWidth=14; ctx.lineCap="round";
+      ctx.beginPath(); ctx.moveTo(p[0][0],p[0][1]); ctx.lineTo(p[1][0],p[1][1]); ctx.stroke();
+    }
+    ctx.strokeStyle="#c33bff"; ctx.lineWidth=8; ctx.lineCap="round";
+    ctx.beginPath(); ctx.moveTo(p[0][0],p[0][1]); ctx.lineTo(p[1][0],p[1][1]); ctx.stroke();
+    ctx.strokeStyle=s.flash>0?"#ffffff":"#e9b6ff"; ctx.lineWidth=2.5;
+    ctx.beginPath(); ctx.moveTo(p[0][0],p[0][1]); ctx.lineTo(p[1][0],p[1][1]); ctx.stroke();
   }
 
   // bumpers
